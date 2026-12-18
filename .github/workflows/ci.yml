@@ -25,13 +25,18 @@ jobs:
         run: |
           grep PRETTY_NAME /etc/os-release; sleep --version | head -1; node --version
           run() {
-            if node_modules/.bin/heft test --test-path-pattern DaemonProcessStat > "/tmp/heft-$1.log" 2>&1; then
-              echo "$1: pass"
+            if node_modules/.bin/heft test --verbose --test-path-pattern DaemonProcessStat > "/tmp/heft-$1.log" 2>&1; then
+              if grep -q "parses a command name that contains spaces and parentheses" "/tmp/heft-$1.log"; then
+                echo "$1: pass"
+              else
+                echo "$1: NOT RUN"; tail -30 "/tmp/heft-$1.log"; exit 1
+              fi
             else
               echo "$1: FAIL"; grep -E "✕|Expected|Received|exited|named" "/tmp/heft-$1.log" | head -20
             fi
           }
           for i in $(seq 1 10); do run "idle-$i"; done
+          echo "--- output of idle-1 ---"; sed -n '/DaemonProcessStat/,$p' /tmp/heft-idle-1.log | head -40
           for c in $(seq 1 "$(nproc)"); do (while :; do :; done) & done
           for i in $(seq 1 10); do run "busy-$i"; done
           kill $(jobs -p) 2>/dev/null || true
