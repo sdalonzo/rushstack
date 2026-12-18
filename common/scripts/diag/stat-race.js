@@ -1,6 +1,8 @@
-// Runs on a Linux CI runner. Reproduces the DaemonProcessStat flake and shows the fix removes it.
-// For each arm, spawns a detached child through a symlink named "a) b (c" and counts how often /proc already
-// shows it as a zombie (state Z) right after 'spawn', and how often the fixed wait sees it named and alive.
+// TEMPORARY, fork only. Compares three ways of starting a child named "a) b (c" and reading /proc/<pid>/stat:
+//   old: /bin/sleep through a link of that name, read right after 'spawn' (the test on main)
+//   v1:  Node.js through a link of that name, wait for the name (first fix)
+//   v2:  Node.js that sets process.title to that name, wait for the name (current fix)
+// Each arm runs with the read right after 'spawn' and 50 ms later, as a busy Jest worker might.
 'use strict';
 const { spawn, execFileSync } = require('node:child_process');
 const { once } = require('node:events');
@@ -18,54 +20,69 @@ function statText(pid) {
     return '';
   }
 }
+function comm(text) {
+  return text ? text.slice(text.indexOf('(') + 1, text.lastIndexOf(')')) : 'gone';
+}
 function state(text) {
-  return text.slice(text.lastIndexOf(')')).split(' ')[1];
+  return text ? text.slice(text.lastIndexOf(')') + 2).split(' ')[0] : 'gone';
 }
 async function waitNamed(pid) {
-  for (let i = 0; i < 250; i++) {
+  // 1 s here; the test's waitUntilAsync allows 5 s.
+  for (let i = 0; i < 50; i++) {
     if (statText(pid).includes(`(${NAME}) `)) return true;
     await new Promise((r) => setTimeout(r, 20));
   }
   return false;
 }
 
-async function arm(label, target, args, waitForName, delayMs = 0) {
-  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'stat-race-'));
-  const exe = path.join(folder, NAME);
-  fs.symlinkSync(target, exe);
+async function arm(label, makeChild, waitForName, delayMs) {
   const tally = {};
   for (let i = 0; i < RUNS; i++) {
-    const child = spawn(exe, args, { detached: true, stdio: 'ignore' });
+    const child = makeChild();
+    const exited = once(child, 'exit');
     await once(child, 'spawn');
-    // A busy parent, such as a Jest worker, reads later than this script does on its own.
     if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
     const named = waitForName ? await waitNamed(child.pid) : statText(child.pid).includes(`(${NAME}) `);
-    const s = state(statText(child.pid)) ?? 'gone';
-    const key = `named=${named} state=${s}`;
+    const text = statText(child.pid);
+    const key = named ? `named state=${state(text)}` : `NOT named, comm=${JSON.stringify(comm(text))} state=${state(text)}`;
     tally[key] = (tally[key] ?? 0) + 1;
     child.kill('SIGKILL');
-    await once(child, 'exit');
+    await exited;
   }
-  fs.rmSync(folder, { recursive: true, force: true });
   console.log(`${label}: ${JSON.stringify(tally)}`);
 }
 
 (async () => {
-  console.log(execFileSync('sh', ['-c', 'grep PRETTY_NAME /etc/os-release; ls -l /bin/sleep /usr/bin/sleep; readlink -f /bin/sleep; sleep --version | head -1; dpkg -S "$(readlink -f /bin/sleep)" 2>&1 | head -1'], { encoding: 'utf8' }));
-  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'stat-name-'));
-  const exe = path.join(folder, NAME);
-  fs.symlinkSync('/bin/sleep', exe);
-  try {
-    execFileSync(exe, ['1'], { stdio: 'pipe' });
-    console.log('renamed sleep: ran for 1 s, exit 0');
-  } catch (e) {
-    console.log(`renamed sleep: exit ${e.status}, stderr ${JSON.stringify(String(e.stderr).trim())}`);
+  console.log(
+    execFileSync('sh', ['-c', 'grep PRETTY_NAME /etc/os-release; readlink -f /bin/sleep; sleep --version | head -1'], {
+      encoding: 'utf8'
+    }) + `node ${process.version}`
+  );
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'stat-race-'));
+  const sleepLink = path.join(folder, 'sleep', NAME);
+  const nodeLink = path.join(folder, 'node', NAME);
+  fs.mkdirSync(path.dirname(sleepLink));
+  fs.mkdirSync(path.dirname(nodeLink));
+  fs.symlinkSync('/bin/sleep', sleepLink);
+  fs.symlinkSync(process.execPath, nodeLink);
+  const options = { detached: true, stdio: 'ignore' };
+  const arms = {
+    old: [() => spawn(sleepLink, ['30'], options), false],
+    v1: [() => spawn(nodeLink, ['-e', 'setTimeout(() => {}, 30000)'], options), true],
+    v2: [
+      () =>
+        spawn(
+          process.execPath,
+          ['-e', `process.title = ${JSON.stringify(NAME)}; setTimeout(() => {}, 30000);`],
+          options
+        ),
+      true
+    ]
+  };
+  for (const delayMs of [0, 50]) {
+    for (const [name, [makeChild, wait]] of Object.entries(arms)) {
+      await arm(`${name}, read ${delayMs} ms after spawn`, makeChild, wait, delayMs);
+    }
   }
   fs.rmSync(folder, { recursive: true, force: true });
-  const old = ['/bin/sleep', ['30'], false];
-  const fixed = [process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], true];
-  await arm('idle, old test (sleep, read right after spawn)', ...old);
-  await arm('idle, new test (node, wait for the name)', ...fixed);
-  await arm('read 50 ms after spawn, old test', ...old, 50);
-  await arm('read 50 ms after spawn, new test', ...fixed, 50);
 })();
