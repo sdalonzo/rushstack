@@ -29,7 +29,7 @@ async function waitNamed(pid) {
   return false;
 }
 
-async function arm(label, target, args, waitForName) {
+async function arm(label, target, args, waitForName, delayMs = 0) {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'stat-race-'));
   const exe = path.join(folder, NAME);
   fs.symlinkSync(target, exe);
@@ -37,6 +37,8 @@ async function arm(label, target, args, waitForName) {
   for (let i = 0; i < RUNS; i++) {
     const child = spawn(exe, args, { detached: true, stdio: 'ignore' });
     await once(child, 'spawn');
+    // A busy parent, such as a Jest worker, reads later than this script does on its own.
+    if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
     const named = waitForName ? await waitNamed(child.pid) : statText(child.pid).includes(`(${NAME}) `);
     const s = state(statText(child.pid)) ?? 'gone';
     const key = `named=${named} state=${s}`;
@@ -64,10 +66,6 @@ async function arm(label, target, args, waitForName) {
   const fixed = [process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], true];
   await arm('idle, old test (sleep, read right after spawn)', ...old);
   await arm('idle, new test (node, wait for the name)', ...fixed);
-  // Busy CPUs, as on a CI runner running Jest workers: twice as many spinning processes as cores.
-  const hogs = os.cpus().map(() => [0, 1]).flat().map(() => spawn(process.execPath, ['-e', 'for (;;) {}'], { stdio: 'ignore' }));
-  await new Promise((r) => setTimeout(r, 500));
-  await arm(`loaded (${hogs.length} spinners on ${os.cpus().length} CPUs), old test`, ...old);
-  await arm(`loaded (${hogs.length} spinners on ${os.cpus().length} CPUs), new test`, ...fixed);
-  for (const hog of hogs) hog.kill('SIGKILL');
+  await arm('read 50 ms after spawn, old test', ...old, 50);
+  await arm('read 50 ms after spawn, new test', ...fixed, 50);
 })();
