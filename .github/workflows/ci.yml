@@ -18,7 +18,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
-      - run: node common/scripts/install-run-rush.js install --to @rushstack/rush-daemon-transport
+      - run: node common/scripts/install-run-rush.js install --bypass-policy --to @rushstack/rush-daemon-transport
       - run: node common/scripts/install-run-rush.js build --to @rushstack/rush-daemon-transport
       - name: DaemonProcessStat.test.ts, 10 runs idle and 10 with every CPU busy
         working-directory: libraries/rush-daemon-transport
