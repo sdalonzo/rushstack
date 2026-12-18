@@ -37,9 +37,9 @@ async function arm(label, target, args, waitForName) {
   for (let i = 0; i < RUNS; i++) {
     const child = spawn(exe, args, { detached: true, stdio: 'ignore' });
     await once(child, 'spawn');
-    const named = waitForName ? await waitNamed(child.pid) : undefined;
+    const named = waitForName ? await waitNamed(child.pid) : statText(child.pid).includes(`(${NAME}) `);
     const s = state(statText(child.pid)) ?? 'gone';
-    const key = waitForName ? `named=${named} state=${s}` : `state=${s}`;
+    const key = `named=${named} state=${s}`;
     tally[key] = (tally[key] ?? 0) + 1;
     child.kill('SIGKILL');
     await once(child, 'exit');
@@ -60,6 +60,14 @@ async function arm(label, target, args, waitForName) {
     console.log(`renamed sleep: exit ${e.status}, stderr ${JSON.stringify(String(e.stderr).trim())}`);
   }
   fs.rmSync(folder, { recursive: true, force: true });
-  await arm('old test (sleep, read right after spawn)', '/bin/sleep', ['30'], false);
-  await arm('new test (node, wait for the name)', process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], true);
+  const old = ['/bin/sleep', ['30'], false];
+  const fixed = [process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], true];
+  await arm('idle, old test (sleep, read right after spawn)', ...old);
+  await arm('idle, new test (node, wait for the name)', ...fixed);
+  // Busy CPUs, as on a CI runner running Jest workers: twice as many spinning processes as cores.
+  const hogs = os.cpus().map(() => [0, 1]).flat().map(() => spawn(process.execPath, ['-e', 'for (;;) {}'], { stdio: 'ignore' }));
+  await new Promise((r) => setTimeout(r, 500));
+  await arm(`loaded (${hogs.length} spinners on ${os.cpus().length} CPUs), old test`, ...old);
+  await arm(`loaded (${hogs.length} spinners on ${os.cpus().length} CPUs), new test`, ...fixed);
+  for (const hog of hogs) hog.kill('SIGKILL');
 })();
