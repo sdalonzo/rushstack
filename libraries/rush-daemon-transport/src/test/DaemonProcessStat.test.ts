@@ -19,10 +19,22 @@ import { waitUntilAsync } from './ProcessWaitFixture';
 const linuxIt: jest.It = process.platform === 'linux' ? it : it.skip;
 // Linux caps pid_max at 2^22, so this pid never exists.
 const IMPOSSIBLE_PID: number = 4194305;
-const SLEEP_SECONDS: string = '30';
 const DIGITS: RegExp = /^\d+$/;
+// The link points at Node.js rather than sleep. A multi-call coreutils, such as uutils on Ubuntu 26.04, picks
+// its utility by the name it was started under, so a sleep renamed to this name exits at once.
+const COMMAND_NAME: string = 'a) b (c';
+const IDLE_SCRIPT: string = 'setTimeout(() => {}, 30000)';
 // The shell starts a 1 s sleep and then becomes a 30 s sleep, which never reaps it, so the first stays a zombie.
 const ZOMBIE_PARENT_SCRIPT: string = 'sleep 1 & echo $!; exec sleep 30';
+
+/** The raw `/proc/<pid>/stat` record, or `''` when it cannot be read. */
+function readStatText(pid: number): string {
+  try {
+    return fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+  } catch {
+    return '';
+  }
+}
 
 linuxIt('reads the group, session and start time of a live process', () => {
   const self: IProcessStat | undefined = readProcessStat(process.pid);
@@ -63,15 +75,20 @@ linuxIt('lists every process that has a /proc record, zombies included', async (
 
 linuxIt('parses a command name that contains spaces and parentheses', async () => {
   const folder: string = fs.mkdtempSync(path.join(os.tmpdir(), 'rushd-stat-'));
-  const executable: string = path.join(folder, 'a) b (c');
-  fs.symlinkSync('/bin/sleep', executable);
-  const child: ChildProcess = spawn(executable, [SLEEP_SECONDS], { detached: true, stdio: 'ignore' });
+  const executable: string = path.join(folder, COMMAND_NAME);
+  fs.symlinkSync(process.execPath, executable);
+  const child: ChildProcess = spawn(executable, ['-e', IDLE_SCRIPT], { detached: true, stdio: 'ignore' });
   await once(child, 'spawn');
   const pid: number = Number(child.pid);
+  // 'spawn' can come before the child's exec has finished, so wait until /proc shows the new name.
+  const named: boolean = await waitUntilAsync(() => readStatText(pid).includes(`(${COMMAND_NAME}) `));
   const stat: IProcessStat | undefined = readProcessStat(pid);
   child.kill('SIGKILL');
   await once(child, 'exit');
   fs.rmSync(folder, { recursive: true, force: true });
-  expect(stat).toMatchObject({ pid, groupId: pid, sessionId: pid, exited: false });
+  expect({ named, stat }).toMatchObject({
+    named: true,
+    stat: { pid, groupId: pid, sessionId: pid, exited: false }
+  });
   expect(stat?.startTime).toMatch(DIGITS);
 });
