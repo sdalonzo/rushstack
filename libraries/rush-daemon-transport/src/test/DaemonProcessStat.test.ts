@@ -5,8 +5,6 @@ import { spawn } from 'node:child_process';
 import type { ChildProcess, ChildProcessByStdio } from 'node:child_process';
 import { once } from 'node:events';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
-import * as path from 'node:path';
 import type { Readable } from 'node:stream';
 
 import { POSIX_PROCESS_GROUP_OPS } from '../DaemonProcessGroup';
@@ -20,10 +18,11 @@ const linuxIt: jest.It = process.platform === 'linux' ? it : it.skip;
 // Linux caps pid_max at 2^22, so this pid never exists.
 const IMPOSSIBLE_PID: number = 4194305;
 const DIGITS: RegExp = /^\d+$/;
-// The link points at Node.js rather than sleep. A multi-call coreutils, such as uutils on Ubuntu 26.04, picks
-// its utility by the name it was started under, so a sleep renamed to this name exits at once.
+// The child gives itself this name with process.title, which Linux applies through prctl. Starting a program
+// through a link of this name doesn't work: on Ubuntu 26.04 sleep is uutils coreutils, which exits at once
+// under another name, and Node.js 24 and later rename their main thread at startup.
 const COMMAND_NAME: string = 'a) b (c';
-const IDLE_SCRIPT: string = 'setTimeout(() => {}, 30000)';
+const NAMED_IDLE_SCRIPT: string = `process.title = ${JSON.stringify(COMMAND_NAME)}; setTimeout(() => {}, 30000);`;
 // The shell starts a 1 s sleep and then becomes a 30 s sleep, which never reaps it, so the first stays a zombie.
 const ZOMBIE_PARENT_SCRIPT: string = 'sleep 1 & echo $!; exec sleep 30';
 
@@ -74,18 +73,17 @@ linuxIt('lists every process that has a /proc record, zombies included', async (
 });
 
 linuxIt('parses a command name that contains spaces and parentheses', async () => {
-  const folder: string = fs.mkdtempSync(path.join(os.tmpdir(), 'rushd-stat-'));
-  const executable: string = path.join(folder, COMMAND_NAME);
-  fs.symlinkSync(process.execPath, executable);
-  const child: ChildProcess = spawn(executable, ['-e', IDLE_SCRIPT], { detached: true, stdio: 'ignore' });
+  const child: ChildProcess = spawn(process.execPath, ['-e', NAMED_IDLE_SCRIPT], {
+    detached: true,
+    stdio: 'ignore'
+  });
   await once(child, 'spawn');
   const pid: number = Number(child.pid);
-  // 'spawn' can come before the child's exec has finished, so wait until /proc shows the new name.
+  // The name appears only once the child's script has run.
   const named: boolean = await waitUntilAsync(() => readStatText(pid).includes(`(${COMMAND_NAME}) `));
   const stat: IProcessStat | undefined = readProcessStat(pid);
   child.kill('SIGKILL');
   await once(child, 'exit');
-  fs.rmSync(folder, { recursive: true, force: true });
   expect({ named, stat }).toMatchObject({
     named: true,
     stat: { pid, groupId: pid, sessionId: pid, exited: false }
