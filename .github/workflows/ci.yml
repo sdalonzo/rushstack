@@ -2,6 +2,8 @@
 name: CI
 on:
   workflow_dispatch:
+  push:
+    branches: ['diag-daemon-process-stat']
 jobs:
   stat-race:
     name: stat race (${{ matrix.os }}, Node.js ${{ matrix.node }})
